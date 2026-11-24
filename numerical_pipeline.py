@@ -1,3 +1,20 @@
+import sys
+import subprocess
+
+try:
+    import category_encoders as ce
+except ImportError:
+    print("Installing category_encoders...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "category_encoders"])
+    import category_encoders as ce
+
+try:
+    from catboost import CatBoostClassifier
+except ImportError:
+    print("Installing catboost...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "catboost"])
+    from catboost import CatBoostClassifier
+
 import os
 import pickle
 import numpy as np
@@ -12,11 +29,9 @@ from torch.utils.data import DataLoader, TensorDataset
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import QuantileTransformer
 from sklearn.metrics import roc_auc_score
-from sklearn.linear_model import LogisticRegression
-import category_encoders as ce
+from sklearn.linear_model import LinearRegression
 import lightgbm as lgb
 import xgboost as xgb
-from catboost import CatBoostClassifier
 
 warnings.filterwarnings('ignore')
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -86,8 +101,19 @@ pred_lgb_opt = np.zeros(len(X_test_scaled))
 pred_cat_opt = np.zeros(len(X_test_scaled))
 pred_xgb_opt = np.zeros(len(X_test_scaled))
 
+lgb_models = []
+cat_models = []
+xgb_models = []
+
+use_gpu = torch.cuda.is_available()
+lgb_device = 'gpu' if use_gpu and False else 'cpu'
+cat_task_type = 'GPU' if use_gpu else 'CPU'
+xgb_device_param = 'cuda' if use_gpu else 'cpu'
+
+print(f"Configuring GBDTs: LightGBM device={lgb_device}, CatBoost task_type={cat_task_type}, XGBoost device={xgb_device_param}")
+
 for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels)):
-    print(f"Training GBDTs Fold {fold + 1} on GPU...")
+    print(f"Training GBDTs Fold {fold + 1}...")
     X_tr, y_tr = X_train_scaled.iloc[train_idx], y_labels[train_idx]
     X_va, y_va = X_train_scaled.iloc[val_idx], y_labels[val_idx]
 
@@ -100,7 +126,7 @@ for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels))
         colsample_bytree=0.65,
         reg_alpha=12.0,
         reg_lambda=15.0,
-        device='gpu',
+        device=lgb_device,
         random_state=42 + fold,
         verbose=-1
     )
@@ -111,19 +137,21 @@ for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels))
     )
     oof_lgb_opt[val_idx] = model_lgb.predict_proba(X_va)[:, 1]
     pred_lgb_opt += model_lgb.predict_proba(X_test_scaled)[:, 1] / n_splits
+    lgb_models.append(model_lgb)
 
     model_cat = CatBoostClassifier(
         iterations=1500,
         learning_rate=0.015,
         depth=7,
         l2_leaf_reg=15.0,
-        task_type='GPU',
+        task_type=cat_task_type,
         random_state=42 + fold,
         verbose=0
     )
     model_cat.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], early_stopping_rounds=150)
     oof_cat_opt[val_idx] = model_cat.predict_proba(X_va)[:, 1]
     pred_cat_opt += model_cat.predict_proba(X_test_scaled)[:, 1] / n_splits
+    cat_models.append(model_cat)
 
     model_xgb = xgb.XGBClassifier(
         n_estimators=1500,
@@ -134,12 +162,13 @@ for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels))
         reg_alpha=12.0,
         reg_lambda=15.0,
         tree_method='hist',
-        device='cuda',
+        device=xgb_device_param,
         random_state=42 + fold
     )
     model_xgb.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
     oof_xgb_opt[val_idx] = model_xgb.predict_proba(X_va)[:, 1]
     pred_xgb_opt += model_xgb.predict_proba(X_test_scaled)[:, 1] / n_splits
+    xgb_models.append(model_xgb)
 
 print(f"LightGBM CV ROC-AUC: {roc_auc_score(y_labels, oof_lgb_opt):.5f}")
 print(f"CatBoost CV ROC-AUC: {roc_auc_score(y_labels, oof_cat_opt):.5f}")
@@ -188,6 +217,7 @@ X_test_tensor = torch.tensor(X_test_scaled.values, dtype=torch.float32)
 
 oof_trans_l0_multidim = np.zeros(len(X_train_scaled))
 pred_trans_l0_multidim = np.zeros(len(X_test_scaled))
+trans_fold_states = []
 
 for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels)):
     print(f"Training Level-0 Variable-Dim Tabular Transformer - Fold {fold + 1}...")
@@ -224,8 +254,9 @@ for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels))
 
     oof_trans_l0_multidim[val_idx] = best_preds
     best_model = TabularTransformerL0MultiDim(num_features=X_train_scaled.shape[1], embed_dims=embed_dims).to(device)
-    best_model.load_state_dict(torch.load(f"best_l0_trans_multidim_fold_{fold}.pth"))
+    best_model.load_state_dict(torch.load(f"best_l0_trans_multidim_fold_{fold}.pth", map_location=device))
     best_model.eval()
+    trans_fold_states.append({k: v.detach().cpu().clone() for k, v in best_model.state_dict().items()})
     with torch.no_grad():
         pred_trans_l0_multidim += best_model(X_test_tensor.to(device)).cpu().numpy().flatten() / n_splits
 
@@ -255,6 +286,7 @@ class TabularNN(nn.Module):
 
 oof_nn = np.zeros(len(X_train_scaled))
 pred_nn = np.zeros(len(X_test_scaled))
+nn_fold_states = []
 
 for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels)):
     print(f"Training Tabular NN - Fold {fold + 1}...")
@@ -291,8 +323,9 @@ for fold, (train_idx, val_idx) in enumerate(skf.split(X_train_scaled, y_labels))
 
     oof_nn[val_idx] = best_preds
     best_model = TabularNN(X_train_scaled.shape[1]).to(device)
-    best_model.load_state_dict(torch.load(f"best_nn_fold_{fold}.pth"))
+    best_model.load_state_dict(torch.load(f"best_nn_fold_{fold}.pth", map_location=device))
     best_model.eval()
+    nn_fold_states.append({k: v.detach().cpu().clone() for k, v in best_model.state_dict().items()})
     with torch.no_grad():
         pred_nn += best_model(X_test_tensor.to(device)).cpu().numpy().flatten() / n_splits
 
@@ -300,98 +333,90 @@ print(f"Deep Tabular NN CV ROC-AUC: {roc_auc_score(y_labels, oof_nn):.5f}")
 
 OOF_train_opt = np.column_stack([oof_lgb_opt, oof_cat_opt, oof_xgb_opt, oof_nn, oof_trans_l0_multidim])
 OOF_test_opt = np.column_stack([pred_lgb_opt, pred_cat_opt, pred_xgb_opt, pred_nn, pred_trans_l0_multidim])
+oof_meta_lr_opt = np.zeros(len(OOF_train_opt))
+pred_meta_lr_opt = np.zeros(len(OOF_test_opt))
+meta_lr_models = []
 
-OOF_train_tensor_opt = torch.tensor(OOF_train_opt, dtype=torch.float32)
-y_train_tensor = torch.tensor(y_labels, dtype=torch.float32).unsqueeze(1)
-OOF_test_tensor_opt = torch.tensor(OOF_test_opt, dtype=torch.float32)
-
-oof_meta_trans_opt = np.zeros(len(OOF_train_opt))
-pred_meta_trans_opt = np.zeros(len(OOF_test_opt))
-
-class SelfAttentionMetaTransformer(nn.Module):
-    def __init__(self, num_models=5, d_model=64, nhead=8, num_layers=3):
-        super(SelfAttentionMetaTransformer, self).__init__()
-        self.projection = nn.Linear(1, d_model)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=128,
-            dropout=0.15,
-            batch_first=True
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.fc = nn.Sequential(
-            nn.Linear(d_model * num_models, 32),
-            nn.SiLU(),
-            nn.Dropout(0.1),
-            nn.Linear(32, 1)
-        )
-
-    def forward(self, x):
-        x = x.unsqueeze(-1)
-        x = self.projection(x)
-        x = self.transformer(x)
-        x = x.view(x.size(0), -1)
-        return torch.sigmoid(self.fc(x))
-
-print("Training Level-1 Self-Attention Meta-Transformer Stacker...")
+print("Training Level-1 Linear Regression Stacker...")
 for fold, (train_idx, val_idx) in enumerate(skf.split(OOF_train_opt, y_labels)):
-    X_tr, y_tr = OOF_train_tensor_opt[train_idx], y_train_tensor[train_idx]
-    X_va, y_va = OOF_train_tensor_opt[val_idx], y_train_tensor[val_idx]
-    train_dataset = TensorDataset(X_tr, y_tr)
-    train_loader = DataLoader(train_dataset, batch_size=256, shuffle=True)
+    X_meta_tr = OOF_train_opt[train_idx]
+    y_meta_tr = y_labels[train_idx]
+    X_meta_va = OOF_train_opt[val_idx]
 
-    model = SelfAttentionMetaTransformer(num_models=5).to(device)
-    criterion = nn.BCELoss()
-    optimizer = optim.AdamW(model.parameters(), lr=5e-4, weight_decay=1e-3)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=20)
+    meta_model = LinearRegression()
+    meta_model.fit(X_meta_tr, y_meta_tr)
 
-    best_auc = 0
-    best_preds = None
-    for epoch in range(20):
-        model.train()
-        for batch_x, batch_y in train_loader:
-            batch_x, batch_y = batch_x.to(device), batch_y.to(device)
-            optimizer.zero_grad()
-            outputs = model(batch_x)
-            loss = criterion(outputs, batch_y)
-            loss.backward()
-            optimizer.step()
-        scheduler.step()
-        model.eval()
-        with torch.no_grad():
-            val_preds = model(X_va.to(device)).cpu().numpy()
-            val_auc = roc_auc_score(y_va.numpy(), val_preds)
-            if val_auc > best_auc:
-                best_auc = val_auc
-                best_preds = val_preds.flatten()
-                torch.save(model.state_dict(), f"best_meta_attention_stack_fold_{fold}.pth")
+    oof_meta_lr_opt[val_idx] = meta_model.predict(X_meta_va)
+    pred_meta_lr_opt += meta_model.predict(OOF_test_opt) / n_splits
+    meta_lr_models.append(meta_model)
 
-    oof_meta_trans_opt[val_idx] = best_preds
-    best_model = SelfAttentionMetaTransformer(num_models=5).to(device)
-    best_model.load_state_dict(torch.load(f"best_meta_attention_stack_fold_{fold}.pth"))
-    best_model.eval()
-    with torch.no_grad():
-        pred_meta_trans_opt += best_model(OOF_test_tensor_opt.to(device)).cpu().numpy().flatten() / n_splits
-
-final_cv = roc_auc_score(y_labels, oof_meta_trans_opt)
-print(f"Level-1 Self-Attention Stacker CV ROC-AUC: {final_cv:.5f}")
-
+final_cv = roc_auc_score(y_labels, oof_meta_lr_opt)
+print(f"Level-1 Linear Regression Stacker CV ROC-AUC: {final_cv:.5f}")
 
 
 pipeline_artifacts = {
+    'artifact_version': 2,
     'target_encoder': target_enc,
     'scaler': scaler,
     'feature_names': all_cols,
+    'categorical_columns': cat_cols,
     'embed_dims': embed_dims,
-    'oof_meta_predictions': oof_meta_trans_opt,
-    'test_meta_predictions': pred_meta_trans_opt,
-    'final_cv_score': final_cv
+    'n_splits': n_splits,
+    'base_models': {
+        'lightgbm': lgb_models,
+        'catboost': cat_models,
+        'xgboost': xgb_models,
+    },
+    'sklearn_meta_models': {
+        'linear_regression': meta_lr_models,
+    },
+    'pytorch_models': {
+        'tabular_transformer_l0': trans_fold_states,
+        'tabular_nn': nn_fold_states,
+    },
+    'model_config': {
+        'tabular_transformer_l0': {
+            'num_features': len(all_cols),
+            'embed_dims': embed_dims,
+            'nhead': 2,
+            'num_layers': 2,
+        },
+        'tabular_nn': {
+            'input_dim': len(all_cols),
+        },
+        'meta_linear_regression': {
+            'input_dim': OOF_train_opt.shape[1],
+            'target': 'binary TARGET values fitted by ordinary least squares',
+        },
+    },
+    'oof_predictions': {
+        'lightgbm': oof_lgb_opt,
+        'catboost': oof_cat_opt,
+        'xgboost': oof_xgb_opt,
+        'tabular_nn': oof_nn,
+        'tabular_transformer_l0': oof_trans_l0_multidim,
+        'meta_linear_regression': oof_meta_lr_opt,
+    },
+    'test_predictions': {
+        'lightgbm': pred_lgb_opt,
+        'catboost': pred_cat_opt,
+        'xgboost': pred_xgb_opt,
+        'tabular_nn': pred_nn,
+        'tabular_transformer_l0': pred_trans_l0_multidim,
+        'meta_linear_regression': pred_meta_lr_opt,
+    },
+    'final_cv_score': final_cv,
 }
 
-# Save the dictionary to a .pkl file
 pickle_filepath = '/content/ensemble_pipeline.pkl'
+os.makedirs(os.path.dirname(pickle_filepath), exist_ok=True)
 with open(pickle_filepath, 'wb') as f:
-    pickle.dump(pipeline_artifacts, f)
+    pickle.dump(pipeline_artifacts, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-print(f"Pipeline artifacts successfully saved to {pickle_filepath}")
+print(f"Complete trained ensemble successfully saved to {pickle_filepath}")
+print(
+    f"Saved fold models: LightGBM={len(lgb_models)}, CatBoost={len(cat_models)}, "
+    f"XGBoost={len(xgb_models)}, Transformer={len(trans_fold_states)}, "
+    f"TabularNN={len(nn_fold_states)}, LinearRegressionStacker={len(meta_lr_models)}"
+)
+print(f"Pickle size: {os.path.getsize(pickle_filepath) / (1024 ** 2):.2f} MB")
