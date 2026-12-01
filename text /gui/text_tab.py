@@ -4,8 +4,6 @@ import sys
 import joblib
 import streamlit as st
 
-# Make the project's text preprocessing module importable when Streamlit
-# is launched from the repository root.
 ROOT_DIR = Path(__file__).resolve().parents[1]
 TEXT_CODE_DIR = ROOT_DIR / "part_c_text"
 if str(TEXT_CODE_DIR) not in sys.path:

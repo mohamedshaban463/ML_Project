@@ -1,5 +1,3 @@
-"""Image tab of the GUI. Call render() from the combined app."""
-
 import sys
 from pathlib import Path
 
@@ -11,16 +9,15 @@ from PIL import Image
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(PROJECT_ROOT))
 
-from src.preprocessing import IMG_SIZE, extract_features, preprocess_image  # noqa: E402
+from src.preprocessing import IMG_SIZE, extract_features, preprocess_image
 
 MODELS_DIR = PROJECT_ROOT / "models"
-TRANSFORMER_PATH = MODELS_DIR / "image_transformer.joblib"  # from the preprocessing notebook
-MODEL_PATH = MODELS_DIR / "image_model.joblib"  # from the modeling notebook
+TRANSFORMER_PATH = MODELS_DIR / "image_transformer.joblib" 
+MODEL_PATH = MODELS_DIR / "image_model.joblib" 
 
 
 @st.cache_resource
 def load_artifact(path, modified_time):
-    """modified_time makes Streamlit reload the file after it is retrained."""
     return joblib.load(path)
 
 

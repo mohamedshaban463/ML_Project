@@ -8,7 +8,6 @@ if str(GUI_DIR) not in sys.path:
 
 from text_tab import render_text_tab
 
-st.set_page_config(page_title="IMDB Sentiment Classifier", layout="centered")
 st.title("IMDB Movie Review Sentiment")
 st.caption("Part C — Text Classification")
 
