@@ -13,7 +13,7 @@ from src.preprocessing import IMG_SIZE, extract_features, preprocess_image
 
 MODELS_DIR = PROJECT_ROOT / "models"
 TRANSFORMER_PATH = MODELS_DIR / "image_transformer.joblib" 
-MODEL_PATH = MODELS_DIR / "image_model.joblib" 
+MODEL_PATH = MODELS_DIR / "baseline" / "logistic_regression.joblib"
 
 
 @st.cache_resource

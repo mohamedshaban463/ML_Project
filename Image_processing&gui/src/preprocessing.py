@@ -36,5 +36,4 @@ def extract_features(image):
     hsv = np.asarray(content.convert("HSV"), dtype=np.float32).reshape(-1, 3)
     hist, _ = np.histogramdd(hsv, bins=HIST_BINS, range=[(0, 256)] * 3)
     color_features = hist.ravel() / hist.sum()
-
     return np.concatenate([shape_features, color_features]).astype(np.float32)
