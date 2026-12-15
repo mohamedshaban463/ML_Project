@@ -32,7 +32,6 @@ def preprocess_image(image):
 
 
 def load_cnn_uint8(image, size=CNN_IMG_SIZE):
-    """Apply EXIF correction, RGB conversion, and deterministic resize for the CNN."""
     rgb = ImageOps.exif_transpose(image).convert("RGB")
     resized = rgb.resize((size, size), Image.Resampling.BILINEAR)
     arr = np.asarray(resized, dtype=np.uint8).copy()
